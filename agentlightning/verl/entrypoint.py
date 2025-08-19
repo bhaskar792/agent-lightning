@@ -1,11 +1,12 @@
 import hydra
 import ray
+import logging
+logger = logging.getLogger(__name__)
 
 from .dataset import AgentDataset
 from .trainer import AgentLightningTrainer
 from verl.trainer.ppo.reward import load_reward_manager
 from verl.trainer.main_ppo import create_rl_sampler
-
 
 @hydra.main(config_path="pkg://agentlightning/verl", config_name="config", version_base=None)
 def main(config):
@@ -29,6 +30,7 @@ def run_ppo(config) -> None:
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
 class TaskRunner:
     def run(self, config):
+        print("[DEBUGB]Running AgentLightning TaskRunner with config:")
         # print initial config
         from pprint import pprint
 
@@ -134,6 +136,7 @@ class TaskRunner:
             config=config.data,
         )
         train_sampler = create_rl_sampler(config.data, train_dataset)
+        print("[DEBUGB]Starting AgentLightningTrainer with the following configuration in TaskRunner:")
         trainer = AgentLightningTrainer(
             config=config,
             tokenizer=tokenizer,
@@ -148,7 +151,14 @@ class TaskRunner:
             collate_fn=collate_fn,
             train_sampler=train_sampler,
         )
+        # print(trainer.config.trainer.output_dir)
+        print("[DEBUGB]AgentLightningTrainer initialized, starting training...")
+        # print current time
+        from datetime import datetime
+        print(f"[DEBUGB]Current time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         trainer.init_workers()
+        logger.info("[DEBUGB]Workers initialized after init_workers, starting training...")
+
         trainer.fit()
 
 

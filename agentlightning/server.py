@@ -175,7 +175,7 @@ class AgentLightningServer:
         self.port = port
         self.endpoint = f"http://{host}:{port}"
         self._task_timeout_seconds = task_timeout_seconds
-
+        print(f"[DEBUGB]AgentLightningServer will run on {self.endpoint}", flush=True)
         # Defer initialization and use event for cross-thread communication
         self._store: Optional[ServerDataStore] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
@@ -188,6 +188,7 @@ class AgentLightningServer:
         self._uvicorn_config = uvicorn.Config(self._app, host=self.host, port=self.port, log_level="info")
         self._uvicorn_server = uvicorn.Server(self._uvicorn_config)
 
+        print(f"[DEBUGB]AgentLightningServer initialized on {self.endpoint}", flush=True)
     # --- ADDED: Lifespan context manager ---
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):

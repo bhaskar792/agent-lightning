@@ -29,7 +29,8 @@ from verl.utils.metric import reduce_metrics
 from verl.utils.tracking import Tracking
 
 from .daemon import AgentModeDaemon
-
+import logging
+loggerlocal = logging.getLogger(__name__)
 
 @contextmanager
 def _timer(name: str, timing_raw: Dict[str, float]):
@@ -235,14 +236,40 @@ class AgentLightningTrainer(RayPPOTrainer):
                 actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                 metrics.update(actor_output_metrics)
 
-            # Log rollout generations if enabled
+            # Log rollout generations - always log prompts and responses for debugging
+            with _timer("log_prompts_and_responses", timing_raw):
+                print(batch.batch.keys())
+                inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
+                outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
+                scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
+                
+                # Log all prompts and responses for debugging
+                loggerlocal.info("="*80)
+                loggerlocal.info("PROMPTS AND RESPONSES FROM LLM:")
+                loggerlocal.info("="*80)
+                
+                # Log first few examples in detail
+                num_to_log = min(3, len(inputs))
+                for i in range(num_to_log):
+                    loggerlocal.info(f"--- EXAMPLE {i+1} ---")
+                    loggerlocal.info(f"PROMPT: {inputs[i]}")
+                    loggerlocal.info(f"RESPONSE: {outputs[i]}")
+                    loggerlocal.info(f"SCORE: {scores[i]:.4f}")
+                    loggerlocal.info("-" * 50)
+                
+                # Log summary statistics
+                loggerlocal.info(f"BATCH SUMMARY:")
+                loggerlocal.info(f"  Total examples: {len(inputs)}")
+                loggerlocal.info(f"  Average score: {np.mean(scores):.4f}")
+                loggerlocal.info(f"  Score range: [{np.min(scores):.4f}, {np.max(scores):.4f}]")
+                loggerlocal.info(f"  Average prompt length: {np.mean([len(p) for p in inputs]):.1f} chars")
+                loggerlocal.info(f"  Average response length: {np.mean([len(r) for r in outputs]):.1f} chars")
+                loggerlocal.info("="*80)
+            
+            # Also dump to file if rollout_data_dir is specified
             rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
             if rollout_data_dir:
                 with _timer("dump_rollout_generations", timing_raw):
-                    print(batch.batch.keys())
-                    inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
-                    outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
-                    scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
                     self._dump_generations(
                         inputs=inputs,
                         outputs=outputs,
@@ -261,6 +288,7 @@ class AgentLightningTrainer(RayPPOTrainer):
         return metrics
 
     def fit(self):
+        loggerlocal.info(f"[DEBUGB-TRAINER] Starting AgentLightningTrainer with config:")
         logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
@@ -269,11 +297,12 @@ class AgentLightningTrainer(RayPPOTrainer):
         )
 
         self.global_steps = 0
-
+        loggerlocal.info(f"[DEBUGB-TRAINER] Global steps initialized to {self.global_steps}")
         # load checkpoint before doing anything
         self._load_checkpoint()
 
         assert self.async_rollout_mode, "If agent mode is enabled, async server must be enabled"
+        loggerlocal.info(f"[DEBUGB-TRAINER] Creating AgentModeDaemon on port {self.config.agentlightning.port}")
         self.agent_mode_daemon = AgentModeDaemon(
             self.config.agentlightning.port,
             self.config.actor_rollout_ref.rollout.n,
@@ -285,7 +314,9 @@ class AgentLightningTrainer(RayPPOTrainer):
             mini_batch_size=self.config.actor_rollout_ref.actor.ppo_mini_batch_size,
             pad_token_id=self.tokenizer.pad_token_id,
         )
+        loggerlocal.info(f"[DEBUGB-TRAINER] Starting AgentModeDaemon...")
         self.agent_mode_daemon.start()
+        loggerlocal.info(f"[DEBUGB-TRAINER] AgentModeDaemon started successfully")
 
         # perform validation before training
         # currently, we only support validation using the reward_function.

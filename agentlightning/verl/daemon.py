@@ -16,6 +16,8 @@ from openai.types.chat.chat_completion import ChatCompletion
 from tensordict import TensorDict
 
 from verl import DataProto
+import logging
+loggerlocal = logging.getLogger(__name__)
 
 configure_logger()
 
@@ -111,7 +113,8 @@ class AgentModeDaemon:
             host="0.0.0.0", port=self.server_port, task_timeout_seconds=self.llm_timeout_seconds
         )
         self.proxy_port = _find_available_port()  # Run proxy on a different port
-
+        print(f"[DEBUGB-DAEMON INIT] Proxy server will run on port {self.proxy_port}", flush=True)
+        print(f"[DEBUGB-DAEMON INIT] AgentLightningServer control plane running on port {self.server_port}", flush=True)
         # Training and Data Configuration
         self.train_rollout_n = train_rollout_n
         self.train_information = train_information
@@ -128,6 +131,19 @@ class AgentModeDaemon:
         self._server_thread: Optional[threading.Thread] = None
         self._proxy_thread: Optional[threading.Thread] = None
         self.is_train = True
+        
+        # Initialize log file for request/response logging
+        import atexit
+        self.log_file = open("proxy_requests_responses.json", "w", encoding="utf-8")
+
+        # Register cleanup function to close file on exit
+        atexit.register(self._cleanup_log_file)
+
+    def _cleanup_log_file(self):
+        """Close the log file when the daemon is destroyed."""
+        if hasattr(self, 'log_file') and self.log_file and not self.log_file.closed:
+            self.log_file.close()
+            print("[DAEMON] Closed proxy log file", flush=True)
 
     def _start_proxy_server(self):
         """
@@ -147,7 +163,8 @@ class AgentModeDaemon:
             # Randomly choose a backend server for load balancing
             target_server = random.choice(self.backend_llm_server_addresses)
             target_url = f"http://{target_server}/v1/{path}"
-
+            print(f"[PROXY test] Proxying request to {target_server}")
+            
             # Copy client request headers, removing the Host header
             headers = {key: value for key, value in request.headers if key.lower() != "host"}
 
@@ -158,7 +175,32 @@ class AgentModeDaemon:
             if current_time - last_request_time > 60 or num_requests == 1 or num_requests % 100 == 0:
                 print(f"Proxying {request.method} request to {target_server}. Request data: {request.get_data()}")
             last_request_time = current_time
-
+            #print the complete request
+            # print(f"[PROXY] Request headers: {headers}")
+            # print(f"[PROXY] Request args: {request.args}")
+            print(f"[PROXY] Request data: {request.get_data()}")
+            
+            # Write request data to log file
+            try:
+                request_data = {
+                    "type": "request",
+                    "request_id": num_requests,
+                    "source_port"
+                    # "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+                    # "unix_timestamp": current_time,
+                    # "method": request.method,
+                    # "path": f"/{path}",
+                    "target_server": target_server,
+                    # "headers": dict(headers),
+                    "request_data": request.get_data().decode('utf-8', errors='replace')
+                }
+                self.log_file.write(json.dumps(request_data) + "\n")
+                self.log_file.flush()
+            except Exception as e:
+                print(f"[PROXY] Error writing request to log: {e}")
+            
+            # print(f"[PROXY] Request cookies: {request.cookies}")
+            # print(f"[PROXY] Request: {request}")
             try:
                 # Forward the request to the target backend
                 resp = requests.request(
@@ -192,6 +234,31 @@ class AgentModeDaemon:
                     # https://github.com/hzy46/verl_agent_mode/blob/2db65ea9858f645a914120357412a7540f8bd82d/verl/trainer/ppo/ray_trainer.py#L692-L711
                     # request_json = json.loads(request.get_data().decode("utf-8"))
                     response_json = json.loads(resp.content.decode("utf-8"))
+                    # pop "prompt_token_ids" 
+                    response_local = response_json.copy()
+                    response_local.pop("prompt_token_ids", None)
+                    # kv_transfer_params"
+                    response_local.pop("kv_transfer_params", None)
+                    # 'response_token_ids'
+                    response_local.pop("response_token_ids", None)
+                    print(f"[PROXY] Response JSON: {response_local}")
+                    
+                    # Write response data to log file
+                    try:
+                        response_data = {
+                            "type": "response",
+                            "request_id": num_requests,
+                            # "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+                            # "unix_timestamp": time.time(),
+                            # "status_code": resp.status_code,
+                            # "response_headers": dict(resp.headers),
+                            "response_json_filtered": response_local
+                        }
+                        self.log_file.write(json.dumps(response_data) + "\n")
+                        self.log_file.flush()
+                    except Exception as e:
+                        print(f"[PROXY] Error writing response to log: {e}")
+                    
                     # response_message = ChatCompletion(**response_json).choices[0].message.model_dump(exclude_unset=True, exclude_none=True)
                     # tool_schemas = request_json.get("tools", None)
                     # prompt_ids = self.tokenizer.apply_chat_template(request_json["messages"], tools=tool_schemas, add_generation_prompt=True, tokenize=True)
@@ -208,8 +275,41 @@ class AgentModeDaemon:
                     # response_json['response_token_ids'] = [response_ids]
                     replaced_return_content = json.dumps(response_json).encode("utf-8")
                     return Response(replaced_return_content, status=resp.status_code, headers=response_headers)
+                
+                # Write non-200 response data to log file
+                try:
+                    response_data = {
+                        "type": "response",
+                        "request_id": num_requests,
+                        "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+                        "unix_timestamp": time.time(),
+                        "status_code": resp.status_code,
+                        "response_headers": dict(resp.headers),
+                        "response_content": resp.content.decode('utf-8', errors='replace'),
+                        "is_error": True
+                    }
+                    self.log_file.write(json.dumps(response_data) + "\n")
+                    self.log_file.flush()
+                except Exception as e:
+                    print(f"[PROXY] Error writing non-200 response to log: {e}")
+                
                 return Response(resp.content, resp.status_code, response_headers)
             except requests.exceptions.RequestException as e:
+                # Write error to log file
+                try:
+                    error_data = {
+                        "type": "error",
+                        "request_id": num_requests,
+                        "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+                        "unix_timestamp": time.time(),
+                        "error": str(e),
+                        "error_type": "RequestException"
+                    }
+                    self.log_file.write(json.dumps(error_data) + "\n")
+                    self.log_file.flush()
+                except Exception as log_e:
+                    print(f"[PROXY] Error writing error to log: {log_e}")
+                
                 abort(500, description=f"Error proxying request: {e}")
 
         def run_app():
@@ -217,7 +317,7 @@ class AgentModeDaemon:
 
         self._proxy_thread = threading.Thread(target=run_app, daemon=True)
         self._proxy_thread.start()
-        print(f"Proxy server running on port {self.proxy_port}")
+        print(f"[DAEMON PROXY] Proxy server running on port {self.proxy_port}", flush=True)
 
     def start(self):
         """Starts the main AgentLightningServer and the proxy server."""
@@ -235,7 +335,7 @@ class AgentModeDaemon:
         if not is_ready:
             raise RuntimeError("AgentLightningServer failed to start within the timeout period.")
 
-        print(f"AgentLightningServer control plane running on port {self.server_port}")
+        print(f"[DAEMON START] AgentLightningServer control plane running on port {self.server_port}", flush=True)
 
         self._start_proxy_server()
 
@@ -514,3 +614,27 @@ class AgentModeDaemon:
         else:
             final_reward = rollout.final_reward
         return final_reward
+# Es@@33im1	jgrg
+# d%d%NHTTP/1.1 200 OK
+# date: Thu, 07 Aug 2025 17:42:01 GMT
+# server: uvicorn
+# content-length: 2111
+# content-type: application/json
+
+# {"id":"chatcmpl-dc122b181fae4be090e6bf4ca93f1870","object":"chat.completion","created":1754588522,"model":"Qwen/Qwen2.5-1.5B-Instruct","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":null,"content":null,"tool_calls":[{"id":"chatcmpl-tool-01f29ac3884a40a6ab9378a053faa890","type":"function","function":{"name":"calculate","arguments":"{\"expression\": \"6 + (6 / 2) + (2 * 6 + 5)\"}"}}]},"logprobs":null,"finish_reason":"tool_calls","stop_reason":null}],"usage":{"prompt_tokens":274,"total_tokens":310,"completion_tokens":36,"prompt_tokens_details":null},"prompt_logprobs":null,"kv_transfer_params":null,"prompt_token_ids":[151644,8948,198,2610,525,264,10950,15235,17847,13,63284,9079,1667,697,7375,13,17841,448,93760,2336,979,279,3383,702,1012,8145,382,2,13852,271,2610,1231,1618,825,476,803,5746,311,7789,448,279,1196,3239,382,2610,525,3897,448,729,32628,2878,366,15918,1472,15918,29,11874,9492,510,27,15918,397,4913,1313,788,330,1688,497,330,1688,788,5212,606,788,330,35597,497,330,4684,788,330,57908,973,14,14170,50985,279,2661,7493,10465,330,13786,788,5212,1313,788,330,1700,497,330,13193,788,5212,28099,788,5212,2102,788,330,9595,497,330,1313,788,330,917,9207,2137,330,6279,788,4383,28099,7914,330,35499,7903,788,895,2137,330,6627,788,895,11248,522,15918,1339,2461,1817,729,1618,11,470,264,2951,1633,448,729,829,323,5977,2878,220,151657,151658,11874,9492,510,151657,198,4913,606,788,366,1688,11494,8066,330,16370,788,366,2116,56080,40432,31296,151658,151645,198,151644,872,198,3862,525,220,21,12408,304,11266,594,19515,13,220,92507,702,4279,279,1372,315,12408,429,11266,702,13,220,13928,702,220,20,803,1091,10917,279,1372,315,12408,429,92507,702,13,220,2585,1657,803,12408,525,304,13928,594,19515,1091,92507,594,19515,30,9258,279,4226,979,498,525,5527,13,576,4226,1265,387,22865,553,2326,25626,1690,28654,14374,63,701,304,279,1352,315,16600,96704,640,25,366,9217,29,16600,13,151645,198,151644,77091,198],"response_token_ids":[[151657,198,4913,606,788,330,35597,497,330,16370,788,5212,28099,788,330,21,488,320,21,608,220,17,8,488,320,17,353,220,21,488,220,20,8,95642,151658,151645]]}
+
+
+
+
+
+
+
+
+# [{"type": "function", "function": {"name": "calculate", "description": "Calculates/evaluates the given expression.", "parameters": {"type": "object", "properties": {"expression": {"title": "Expression", "type": "string"}}, "required": ["expression"], "additionalProperties": false}, "strict": false}}], "type": "LLMCall", "messages": [{"content": "You are a helpful AI assistant. Solve tasks using your tools. Reply with TERMINATE when the task has been completed.", "role": "system"}, {"role": "user", "name": "user", "content": "If Mark weighs 150 pounds and Susan weighs 20 pounds less than Mark.  And their friend Bob weighs twice as much as Susan.  What is the average weight of the 3 friends? Output the answer when you are ready. The answer should be surrounded by three sharps (`###`), in the form of ### ANSWER: <answer> ###."}], "response": {"id": "chatcmpl-a7872fc6f02c4db287ce8c53c55efb93", "choices": [{"finish_reason": "stop", "index": 0, "logprobs": null, "message": {"content": "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"150 + (150 - 20) + (2 * (150 - 20)) / 3\"}}\n</tool_call>", "refusal": null, "role": "assistant", "annotations": null, "audio": null, "function_call": null, "tool_calls": [], "reasoning_content": null}, "stop_reason": null}], "created": 1755548057, "model": "Qwen/Qwen2.5-1.5B-Instruct", "object": "chat.completion", "service_tier": null, "system_fingerprint": null, "usage": {"completion_tokens": 47, "prompt_tokens": 264, "total_tokens": 311, "completion_tokens_details": null, "prompt_tokens_details": null}, "prompt_logprobs": null, "kv_transfer_params": null, "prompt_token_ids": [151644, 8948, 198, 2610, 525, 264, 10950, 15235, 17847, 13, 63284, 9079, 1667, 697, 7375, 13, 17841, 448, 93760, 2336, 979, 279, 3383, 702, 1012, 8145, 382, 2, 13852, 271, 2610, 1231, 1618, 825, 476, 803, 5746, 311, 7789, 448, 279, 1196, 3239, 382, 2610, 525, 3897, 448, 729, 32628, 2878, 366, 15918, 1472, 15918, 29, 11874, 9492, 510, 27, 15918, 397, 4913, 1313, 788, 330, 1688, 497, 330, 1688, 788, 5212, 606, 788, 330, 35597, 497, 330, 4684, 788, 330, 57908, 973, 14, 14170, 50985, 279, 2661, 7493, 10465, 330, 13786, 788, 5212, 1313, 788, 330, 1700, 497, 330, 13193, 788, 5212, 28099, 788, 5212, 2102, 788, 330, 9595, 497, 330, 1313, 788, 330, 917, 9207, 2137, 330, 6279, 788, 4383, 28099, 7914, 330, 35499, 7903, 788, 895, 2137, 330, 6627, 788, 895, 11248, 522, 15918, 1339, 2461, 1817, 729, 1618, 11, 470, 264, 2951, 1633, 448, 729, 829, 323, 5977, 2878, 220, 151657, 151658, 11874, 9492, 510, 151657, 198, 4913, 606, 788, 366, 1688, 11494, 8066, 330, 16370, 788, 366, 2116, 56080, 40432, 31296, 151658, 151645, 198, 151644, 872, 198, 2679, 4389, 49442, 220, 16, 20, 15, 16302, 323, 29933, 49442, 220, 17, 15, 16302, 2686, 1091, 4389, 13, 220, 1597, 862, 4238, 14261, 49442, 10917, 438, 1753, 438, 29933, 13, 220, 3555, 374, 279, 5461, 4680, 315, 279, 220, 18, 4780, 30, 9258, 279, 4226, 979, 498, 525, 5527, 13, 576, 4226, 1265, 387, 22865, 553, 2326, 25626, 1690, 28654, 14374, 63, 701, 304, 279, 1352, 315, 16600, 96704, 640, 25, 366, 9217, 29, 16600, 13, 151645, 198, 151644, 77091, 198], "response_token_ids": [[151657, 198, 4913, 606, 788, 330, 35597, 497, 330, 16370, 788, 5212, 28099, 788, 330, 16, 20, 15, 488, 320, 16, 20, 15, 481, 220, 17, 15, 8, 488, 320, 17, 353, 320, 16, 20, 15, 481, 220, 17, 15, 593, 608, 220, 18, 95642, 151658, 151645]]}, "prompt_tokens": 264, "completion_tokens": 47, "agent_id": null}
+
+
+
+
+
+
+# {'id': 'chatcmpl-a7872fc6f02c4db287ce8c53c55efb93', 'object': 'chat.completion', 'created': 1755548057, 'model': 'Qwen/Qwen2.5-1.5B-Instruct', 'choices': [{'index': 0, 'message': {'role': 'assistant', 'reasoning_content': None, 'content': '<tool_call>\n{"name": "calculate", "arguments": {"expression": "150 + (150 - 20) + (2 * (150 - 20)) / 3"}}\n</tool_call>', 'tool_calls': []}, 'logprobs': None, 'finish_reason': 'stop', 'stop_reason': None}], 'usage': {'prompt_tokens': 264, 'total_tokens': 311, 'completion_tokens': 47, 'prompt_tokens_details': None}, 'prompt_logprobs': None}
